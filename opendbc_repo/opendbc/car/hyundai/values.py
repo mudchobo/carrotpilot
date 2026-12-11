@@ -54,6 +54,15 @@ class CarControllerParams:
       self.STEER_DELTA_UP = 2
       self.STEER_DELTA_DOWN = 3
 
+    # CAN/CAN FD blended (2023-24 Palisade/Telluride HDA II): steering goes through the CAN FD LKAS message
+    # relayed by the ADAS ECU, so keep the classic-HKG torque scale with the gentler CAN FD ramp rates.
+    elif CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      self.STEER_MAX = 384
+      self.STEER_DRIVER_ALLOWANCE = 50
+      self.STEER_THRESHOLD = 150
+      self.STEER_DELTA_UP = 2
+      self.STEER_DELTA_DOWN = 3
+
     # To determine the limit for your car, find the maximum value that the stock LKAS will request.
     # If the max stock LKAS request is <384, add your car to this list.
     elif CP.carFingerprint in (CAR.GENESIS_G80, CAR.HYUNDAI_ELANTRA, CAR.HYUNDAI_ELANTRA_GT_I30, CAR.HYUNDAI_IONIQ,
@@ -85,6 +94,7 @@ class HyundaiSafetyFlags(IntFlag):
   CANFD_LKA_STEERING_ALT = 128
   FCEV_GAS = 256
   ALT_LIMITS_2 = 512
+  CAN_CANFD_BLENDED = 1024  # CAN FD ADAS bus + classic CAN powertrain (2023-24 Palisade/Telluride HDA II)
   CANFD_CLUSTER_DIRECT_TX = 2048
   CANFD_SPAS_BLINKERS = 4096  # Retired; reserved, never enable
   PEDAL_INTERCEPTOR = 8192
@@ -150,6 +160,10 @@ class HyundaiFlags(IntFlag):
 
   PEDAL_INTERCEPTOR = 2 ** 29
 
+  # CAN FD ADAS bus (LKAS/ADRV/front radar) with a classic CAN powertrain (SCC11/12, MDPS12, CLU11).
+  # Needs two pandas; not part of the CANFD path. 2023-24 Palisade/Telluride with HDA II.
+  CAN_CANFD_BLENDED = 2 ** 30
+
   CC_ONLY_CAR = 2 ** 31
 
 class HyundaiExtFlags(IntFlag):
@@ -167,6 +181,7 @@ class HyundaiExtFlags(IntFlag):
   BOSCH_RADAR = 2 ** 17  # passive Bosch MRRevo14F 0x601-0x612 receive provider (see BOSCH_MRREVO14F_CAR)
   BOSCH_RADAR_BUS1 = 2 ** 18  # Observed receive src=1; otherwise use LKAS camera CAN (src=2)
   CANFD_INDICATOR_HOLD = 2 ** 19  # Observed camera ADRV_0x1EA/DLC32 for an external indicator hold
+  RADAR_210_21F_BLENDED = 2 ** 20  # CAN/CAN FD blended front radar: 0x210-0x21F, 16 x 32 bytes on ACAN
 
 class Footnote(Enum):
   CANFD = CarFootnote(
@@ -194,6 +209,9 @@ class HyundaiPlatformConfig(PlatformConfig):
 
     if self.flags & HyundaiFlags.MIN_STEER_32_MPH:
       self.specs = self.specs.override(minSteerSpeed=32 * CV.MPH_TO_MS)
+
+    if self.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      self.dbc_dict = {Bus.pt: "hyundai_palisade_2023_generated"}
 
 
 @dataclass
@@ -396,6 +414,14 @@ class CAR(Platforms):
     ],
     CarSpecs(mass=1999, wheelbase=2.9, steerRatio=15.6 * 1.15, tireStiffnessFactor=0.63),
     flags=HyundaiFlags.MANDO_RADAR | HyundaiFlags.CHECKSUM_CRC8,
+  )
+  HYUNDAI_PALISADE_2023 = HyundaiPlatformConfig(
+    [
+      HyundaiCarDocs("Hyundai Palisade (with HDA II) 2023-24", "All", car_parts=CarParts.common([CarHarness.hyundai_r])),
+      HyundaiCarDocs("Kia Telluride (with HDA II) 2023-24", "All", car_parts=CarParts.common([CarHarness.hyundai_p])),
+    ],
+    HYUNDAI_PALISADE.specs,
+    flags=HyundaiFlags.CHECKSUM_CRC8 | HyundaiFlags.CAN_CANFD_BLENDED | HyundaiFlags.RADAR_SCC,
   )
   HYUNDAI_VELOSTER = HyundaiPlatformConfig(
     [HyundaiCarDocs("Hyundai Veloster 2019-20", min_enable_speed=5. * CV.MPH_TO_MS, car_parts=CarParts.common([CarHarness.hyundai_e]))],

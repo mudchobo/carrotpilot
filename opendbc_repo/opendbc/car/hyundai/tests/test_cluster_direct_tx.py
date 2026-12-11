@@ -74,7 +74,7 @@ def test_direct_tx_setting_defaults_and_safety_bit():
   assert setting["default"] == 0 and setting["control"] == "toggle"
   keys = (root / "openpilot/common/params_keys.h").read_text(encoding="utf-8")
   assert '{"HyundaiCanfdClusterDirectTx", {PERSISTENT, BOOL, "0"}}' in keys
-  # Bit 1024 belongs to the separately gated parked blinker diagnostic.
+  # Bit 1024 belongs to the CAN/CAN FD blended (Palisade 2023 HDA II) safety mode.
   assert HyundaiSafetyFlags.CANFD_CLUSTER_DIRECT_TX == 2048
   header = (root / "opendbc_repo/opendbc/safety/safety/safety_hyundai_canfd.h").read_bytes()
   assert b"HYUNDAI_PARAM_CANFD_CLUSTER_DIRECT_TX = 2048;" in header

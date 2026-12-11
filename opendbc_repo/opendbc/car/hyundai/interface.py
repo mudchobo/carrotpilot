@@ -5,7 +5,7 @@ from opendbc.car.hyundai.values import HyundaiFlags, CAR, DBC, CANFD_RADAR_SCC_C
                                                    UNSUPPORTED_LONGITUDINAL_CAR, HyundaiSafetyFlags, HyundaiExtFlags, \
                                                    CANFD_HYBRID_STATUS_ADDR, CANFD_HYBRID_STATUS_DLC, \
                                                    EV_MODE_STATUS_ADDR, EV_MODE_STATUS_DLC, bosch_mrrevo14f_bus
-from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR
+from opendbc.car.hyundai.radar_interface import RADAR_START_ADDR, has_radar_210_21f
 from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.disable_ecu import disable_ecu
 from opendbc.car.hyundai.carcontroller import CarController
@@ -36,6 +36,12 @@ class CarInterface(CarInterfaceBase):
     params = Params()
     camera_scc = params.get_int("HyundaiCameraSCC")
     hda2 = params.get_int("CanfdHDA2") > 0
+    blended = bool(ret.flags & HyundaiFlags.CAN_CANFD_BLENDED)
+    if blended:
+      # CAN/CAN FD blended HDA II (Palisade 2023): the harness bus layout is fixed and the
+      # SCC radar stays on the powertrain bus, so the camera-SCC wiring modes do not apply.
+      camera_scc = 0
+      hda2 = False
     if camera_scc > 0:
       ret.flags |= HyundaiFlags.CAMERA_SCC.value
       print("$$$CAMERA_SCC toggled...")
@@ -49,7 +55,7 @@ class CarInterface(CarInterfaceBase):
     if candidate == CAR.KIA_SORENTO:
       ret.extFlags |= HyundaiExtFlags.RADAR_GROUP4.value
 
-    CAN = CanBus(None, fingerprint, hda2)
+    CAN = CanBus(None, fingerprint, hda2, blended)
 
     # Prefer the current camera wiring, while supporting recorded src=1 wiring.
     bosch_bus = bosch_mrrevo14f_bus(candidate, ret.flags, fingerprint, (CAN.CAM, CAN.ACAN))
@@ -177,25 +183,38 @@ class CarInterface(CarInterfaceBase):
     else:
       # Shared configuration for non CAN-FD cars
       ret.alphaLongitudinalAvailable = True #candidate not in (UNSUPPORTED_LONGITUDINAL_CAR | CAMERA_SCC_CAR)
-      ret.enableBsm = 0x58b in fingerprint[0]
+      ret.enableBsm = 0x58b in fingerprint[CAN.ECAN if blended else 0]
       print(f"$$$ enableBsm = {ret.enableBsm}")
 
-      # Send LFA message on cars with HDA
-      if 0x485 in fingerprint[2]:
-        ret.flags |= HyundaiFlags.SEND_LFA.value
-        print("$$$SEND_LFA")
+      # Blended cars send their own LFAHDA_MFC, and their stock radar keeps owning FCA11.
+      if not blended:
+        # Send LFA message on cars with HDA
+        if 0x485 in fingerprint[2]:
+          ret.flags |= HyundaiFlags.SEND_LFA.value
+          print("$$$SEND_LFA")
 
-      # These cars use the FCA11 message for the AEB and FCW signals, all others use SCC12
-      if 0x38d in fingerprint[0] or 0x38d in fingerprint[2]:
-        ret.flags |= HyundaiFlags.USE_FCA.value
-        print("$$$USE_FCA")
+        # These cars use the FCA11 message for the AEB and FCW signals, all others use SCC12
+        if 0x38d in fingerprint[0] or 0x38d in fingerprint[2]:
+          ret.flags |= HyundaiFlags.USE_FCA.value
+          print("$$$USE_FCA")
 
       if ret.flags & HyundaiFlags.LEGACY:
         # these cars require a special panda safety mode due to missing counters and checksums in the messages
         ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundaiLegacy)]
         print("$$$Legacy Safety Model")
       else:
-        ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0)]
+        cfgs = [get_safety_config(structs.CarParams.SafetyModel.hyundai, 0)]
+        if blended and CAN.ECAN >= 4:
+          cfgs.insert(0, get_safety_config(structs.CarParams.SafetyModel.noOutput))
+        ret.safetyConfigs = cfgs
+
+      if blended:
+        print("$$$CAN/CAN FD blended (HDA II)")
+        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAN_CANFD_BLENDED.value
+        # Front radar tracks are only decoded when every 0x210-0x21F message is seen on A-CAN.
+        if has_radar_210_21f(fingerprint[CAN.ACAN]):
+          print("##### Blended radar tracks detected (0x210-0x21F)")
+          ret.extFlags |= HyundaiExtFlags.RADAR_210_21F_BLENDED.value
 
       if ret.flags & HyundaiFlags.CAMERA_SCC:
         ret.safetyConfigs[0].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
@@ -252,10 +271,11 @@ class CarInterface(CarInterfaceBase):
         print("$$$$ NaviCluster = False")
 
     else:
-      if 1348 in fingerprint[0]:
+      # The blended Navi_HU only carries SpeedLim_Nav_Clu (no camera flag), so it is not used as NAVI_CLUSTER.
+      if not blended and 1348 in fingerprint[0]:
         ret.extFlags |= HyundaiExtFlags.NAVI_CLUSTER.value
         print("$$$$ NaviCluster = True")
-      if 1157 in fingerprint[0] or 1157 in fingerprint[2]:
+      if not blended and (1157 in fingerprint[0] or 1157 in fingerprint[2]):
         ret.extFlags |= HyundaiExtFlags.HAS_LFAHDA.value
         print("$$$$ HasLFAHDA")
       if 1007 in fingerprint[0]:
@@ -312,11 +332,13 @@ class CarInterface(CarInterfaceBase):
     pedal_interceptor = get_pedal_interceptor_params(CP) is not None
     if CP.openpilotLongitudinalControl and not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC) and not pedal_interceptor and not bosch_passive:
       addr, bus = 0x7d0, 0
-      if CP.flags & HyundaiFlags.CANFD_HDA2.value:
+      if CP.flags & (HyundaiFlags.CANFD_HDA2 | HyundaiFlags.CAN_CANFD_BLENDED):
+        # HDA II: disable the ADAS Driving ECU, the radar keeps running (and sending FCA11 on blended cars)
         addr, bus = 0x730, CanBus(CP).ECAN
       disable_ecu(can_recv, can_send, bus=bus, addr=addr, com_cont_req=b'\x28\x83\x01')
 
-    if params.get_int("EnableRadarTracks") > 0 and not CP.flags & HyundaiFlags.CANFD and not pedal_interceptor and not bosch_passive:
+    if (params.get_int("EnableRadarTracks") > 0 and not CP.flags & (HyundaiFlags.CANFD | HyundaiFlags.CAN_CANFD_BLENDED) and
+        not pedal_interceptor and not bosch_passive):
       result = enable_radar_tracks(CP, can_recv, can_send)
       params.put_bool("EnableRadarTracksResult", result)
 

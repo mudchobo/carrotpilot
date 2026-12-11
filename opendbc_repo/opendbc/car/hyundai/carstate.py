@@ -5,6 +5,7 @@ import numpy as np
 import ast
 
 from opendbc.can import CANDefine, CANParser
+from opendbc.can.dbc import DBC as DBCFile
 from opendbc.car import Bus, create_button_events, structs, DT_CTRL
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.carlog import carlog
@@ -258,11 +259,17 @@ def update_canfd_auto_hold_interlock_state(avh_state: int, avh_lamp: int, oem_ho
   return oem_hold_latched, release_grace_frames
 
 
-def _get_legacy_button_capabilities(fingerprint: dict[int, int]) -> tuple[bool, bool, bool]:
+def _get_legacy_button_capabilities(fingerprint: dict[int, int], dbc_addresses=None) -> tuple[bool, bool, bool]:
+  # A button message is only usable when the parser's DBC defines it: the Palisade 2023 HDA II
+  # E-CAN carries 0x416 (and possibly 0x3EF), which its DBC does not, and reading an undefined
+  # message makes the CAN parser assert on card's first update.
+  def available(addr: int) -> bool:
+    return addr in fingerprint and (dbc_addresses is None or addr in dbc_addresses)
+
   return (
-    LEGACY_LFA_BUTTON_ADDR in fingerprint,
-    LEGACY_CRUISE_BUTTON_ALT_ADDR in fingerprint,
-    LEGACY_LFA_BUTTON_ALT_ADDR in fingerprint,
+    available(LEGACY_LFA_BUTTON_ADDR),
+    available(LEGACY_CRUISE_BUTTON_ALT_ADDR),
+    available(LEGACY_LFA_BUTTON_ALT_ADDR),
   )
 
 
@@ -468,7 +475,9 @@ class CarState(CarStateBase):
     self.params = CarControllerParams(CP)
     self.op_params = Params()
     # Diagnostic only: retain this onroad session's observed camera-bus SCC.
-    self.camera_scc_hint_enabled = self.op_params.get_int("HyundaiCameraSCC") == 0 and not (CP.flags & HyundaiFlags.CAMERA_SCC)
+    # Blended HDA II cars have a fixed harness; their SCC never moves to the camera bus.
+    self.camera_scc_hint_enabled = (self.op_params.get_int("HyundaiCameraSCC") == 0 and
+                                    not (CP.flags & (HyundaiFlags.CAMERA_SCC | HyundaiFlags.CAN_CANFD_BLENDED)))
     self.camera_scc_hint = False
     self.op_params.put_bool("HyundaiCameraSccHint", False)
 
@@ -571,8 +580,10 @@ class CarState(CarStateBase):
       ecu_disabled = True
 
 
+    # Blended HDA II cars carry the classic powertrain (button) bus on the second panda's E-CAN.
+    button_bus = CanBus(CP).ECAN if CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else 0
     self.HAS_LFA_BUTTON, self.CRUISE_BUTTON_ALT, self.CRUISE_BUTTON_LFA = (
-      _get_legacy_button_capabilities(fingerprints[0])
+      _get_legacy_button_capabilities(fingerprints[button_bus], DBCFile(DBC[CP.carFingerprint][Bus.pt]).addr_to_msg)
     )
 
     cam_bus = CanBus(CP).CAM
@@ -742,13 +753,19 @@ class CarState(CarStateBase):
           print("cp_alt.seen_addresses = None")
       if not canfd:
         if self.controls_ready_count == 104:
-          if not add_and_cache(self.cp_cam, "FCA11", "fca11"):
-            add_and_cache(self.cp, "FCA11", "fca11")
-          add_and_cache(self.cp_cam, "LKAS11", "lkas11")
+          if self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+            # LKAS11 is generated from scratch on blended cars; the camera's CAN FD LFA lane message is
+            # copied to keep the ADAS ECU's own LFA from activating.
+            add_and_cache(self.cp_cam, "CAM_0x2a4", "cam_0x2a4")
+          else:
+            if not add_and_cache(self.cp_cam, "FCA11", "fca11"):
+              add_and_cache(self.cp, "FCA11", "fca11")
+            add_and_cache(self.cp_cam, "LKAS11", "lkas11")
           add_and_cache(self.cp, "CLU11", "clu11")
         elif self.controls_ready_count == 105:
           cp_cruise = self.cp_cam if self.CP.flags & HyundaiFlags.CAMERA_SCC else self.cp
-          scc_messages_expected = not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC
+          scc_messages_expected = ((not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC) and
+                                   not self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED)
           if scc_messages_expected:
             add_and_cache(cp_cruise, "SCC11", "scc11")
             add_and_cache(cp_cruise, "SCC12", "scc12")
@@ -837,7 +854,10 @@ class CarState(CarStateBase):
       return self.update_canfd(can_parsers)
 
     ret = structs.CarState()
+    blended = bool(self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED)
     cp_cruise = cp_cam if self.CP.flags & HyundaiFlags.CAMERA_SCC else cp
+    # Blended SCC11 carries only acceleration/jerk; the main/set-speed/gap/display fields live in SCC12.
+    scc_info_msg = "SCC12" if blended else "SCC11"
     self.is_metric = cp.vl["CLU11"]["CF_Clu_SPEED_UNIT"] == 0
     speed_conv = CV.KPH_TO_MS if self.is_metric else CV.MPH_TO_MS
 
@@ -846,7 +866,7 @@ class CarState(CarStateBase):
 
     ret.seatbeltUnlatched = cp.vl["CGW1"]["CF_Gway_DrvSeatBeltSw"] == 0
 
-    if cp.ts_nanos["EMS21"]["SCR_UREA_LEVEL"] > 0:
+    if cp.ts_nanos.get("EMS21", {}).get("SCR_UREA_LEVEL", 0) > 0:
       ret.ureaGauge = float(np.clip(cp.vl["EMS21"]["SCR_UREA_LEVEL"] / 100.0, 0.0, 1.0))
 
     ret.wheelSpeeds = self.get_wheel_speeds(
@@ -890,13 +910,13 @@ class CarState(CarStateBase):
       ret.cruiseState.standstill = False
       ret.cruiseState.nonAdaptive = False
     elif not self.CP.flags & HyundaiFlags.CC_ONLY_CAR:
-      self.main_enabled = ret.cruiseState.available = cp_cruise.vl["SCC11"]["MainMode_ACC"] == 1
+      self.main_enabled = ret.cruiseState.available = cp_cruise.vl[scc_info_msg]["MainMode_ACC"] == 1
       ret.cruiseState.enabled = cp_cruise.vl["SCC12"]["ACCMode"] != 0
-      ret.cruiseState.standstill = cp_cruise.vl["SCC11"]["SCCInfoDisplay"] == 4.
-      ret.cruiseState.nonAdaptive = cp_cruise.vl["SCC11"]["SCCInfoDisplay"] == 2.  # Shows 'Cruise Control' on dash
-      ret.cruiseState.speed = cp_cruise.vl["SCC11"]["VSetDis"] * speed_conv
+      ret.cruiseState.standstill = cp_cruise.vl[scc_info_msg]["SCCInfoDisplay"] == 4.
+      ret.cruiseState.nonAdaptive = cp_cruise.vl[scc_info_msg]["SCCInfoDisplay"] == 2.  # Shows 'Cruise Control' on dash
+      ret.cruiseState.speed = cp_cruise.vl[scc_info_msg]["VSetDis"] * speed_conv
 
-      ret.pcmCruiseGap = cp_cruise.vl["SCC11"]["TauGapSet"]
+      ret.pcmCruiseGap = cp_cruise.vl[scc_info_msg]["TauGapSet"]
 
     if self.pedal_interceptor_params is not None:
       pedal_interceptor_params = self.pedal_interceptor_params
@@ -986,7 +1006,9 @@ class CarState(CarStateBase):
 
       ret.gearShifter = self.gear_shifter
 
-    if not self.CP.flags & HyundaiFlags.CC_ONLY_CAR and (not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC):
+    # Blended cars use a different SCC/FCA layout without the AEB/FCW warning fields decoded here.
+    if (not self.CP.flags & HyundaiFlags.CC_ONLY_CAR and not self.CP.flags & HyundaiFlags.CAN_CANFD_BLENDED and
+        (not self.CP.openpilotLongitudinalControl or self.CP.flags & HyundaiFlags.CAMERA_SCC)):
       aeb_src = "FCA11" if self.CP.flags & HyundaiFlags.USE_FCA.value else "SCC12"
       aeb_sig = "FCA_CmdAct" if self.CP.flags & HyundaiFlags.USE_FCA.value else "AEB_CmdAct"
       aeb_warning = cp_cruise.vl[aeb_src]["CF_VSM_Warn"] != 0
@@ -3847,6 +3869,15 @@ class CarState(CarStateBase):
   def get_can_parsers(self, CP):
     if CP.flags & HyundaiFlags.CANFD:
       return self.get_can_parsers_canfd(CP)
+
+    if CP.flags & HyundaiFlags.CAN_CANFD_BLENDED:
+      # CAN/CAN FD blended HDA II: the classic powertrain bus is the second panda's E-CAN and the
+      # camera side of the CAN FD ADAS bus is CAM. The blended DBC has no EMS21.
+      CAN = CanBus(CP)
+      return {
+        Bus.pt: register_vehicle_gps(CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.ECAN)),
+        Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CAN.CAM),
+      }
 
     parsers = {
       # EMS21 carries SCR_UREA_LEVEL on diesel platforms. NaN frequency makes
