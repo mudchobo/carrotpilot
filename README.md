@@ -1,3 +1,135 @@
+# carrotpilot — 팰리세이드 HDA II 개인 포크
+
+이 저장소(`mudchobo/carrotpilot`)는 [ajouatom/openpilot](https://github.com/ajouatom/openpilot)
+`carrot-wip`에 현대 팰리세이드 / 기아 텔루라이드 2023-24 HDA II (CAN/CAN FD 블렌디드) 지원을 더한
+개인용 포크입니다. 이 절 아래의 [carrotpilot 원래 README](#carrotpilot)는 upstream 그대로입니다.
+
+| | 저장소 | 브랜치 |
+|---|---|---|
+| 이 포크 | `mudchobo/carrotpilot` | `main` (기본 브랜치) |
+| upstream | `ajouatom/openpilot` | `carrot-wip` |
+
+`opendbc_repo`는 서브모듈이 아니라 이 저장소 안의 일반 디렉터리입니다. 그래서 이전
+`mudchobo/openpilot`(sunnypilot) 포크와 달리 opendbc 포크를 따로 두지 않고, 저장소 하나만 정리하면 됩니다.
+
+## 브랜치 모양: upstream 기록 + 정확히 커밋 1개
+
+**`main`은 항상 `upstream/carrot-wip` 바로 위에 포크 커밋 1개만 얹은 상태로 유지합니다.**
+
+```
+xxxxxxxxx Palisade HDA II fork                      <- 우리가 가진 유일한 커밋
+9518ffdc5 Integrate Tesla Gen2 recognition ... (#620) <- upstream/carrot-wip, 손대지 않음
+...
+```
+
+이렇게 하면 `git diff upstream/carrot-wip`이 곧 포크 전체이고, upstream 커밋은 원래 해시와 서명을
+그대로 유지하며, 우리 merge 커밋이 기록에 쌓이지 않습니다.
+
+### upstream 따라가기
+
+`git merge upstream/carrot-wip`은 쓰지 않습니다. merge 커밋이 남고 동기화할 때마다 기록이 늘어납니다.
+대신 포크 커밋 하나를 새 upstream 위에 다시 올립니다.
+
+```bash
+git fetch upstream carrot-wip
+git checkout main
+git rebase upstream/carrot-wip     # 커밋이 하나뿐이라 충돌도 한 번만 해결
+# 충돌 해결 → git add <파일> → git rebase --continue
+# 아래 '푸시 전 확인'을 실행한 뒤
+git push --force-with-lease origin main
+```
+
+이미 merge로 upstream을 받아 버렸다면, 작업 트리를 그대로 커밋 1개로 바꿀 수 있습니다. 현재 HEAD가
+`upstream/carrot-wip`을 모두 포함할 때만 씁니다(포함하지 않으면 upstream 변경이 되돌려집니다).
+
+```bash
+git merge-base --is-ancestor upstream/carrot-wip HEAD && echo ok   # ok가 나와야 함
+NEW=$(git commit-tree HEAD^{tree} -p upstream/carrot-wip -F msg.txt)
+git diff --stat upstream/carrot-wip $NEW    # 포크 변경만 보여야 함
+git reset --hard $NEW
+```
+
+### 포크에 기능을 더하거나 고칠 때
+
+- `main`에 두 번째 커밋을 쌓지 않습니다. 변경은 그 커밋 하나에 합칩니다
+  (`git commit --amend`, 또는 작업 브랜치에서 `git rebase -i`/`git reset --soft upstream/carrot-wip` 뒤 다시 커밋).
+- PR로 검토하려면 PR 브랜치도 `upstream/carrot-wip` + 커밋 1개(포크 전체) 모양으로 만듭니다.
+  반영은 GitHub의 Merge 버튼(merge 커밋이 생김)이 아니라 그 브랜치를 `main`으로 푸시해서 합니다.
+
+  ```bash
+  git push --force-with-lease origin <PR 브랜치>:main
+  ```
+
+- **커밋 메시지는 포크의 목록입니다.** 기능마다 한 절씩 두고, 기능을 더하거나 뺄 때 함께 고칩니다.
+  upstream과 왜 다른지가 남는 유일한 기록입니다.
+
+## 차량(장치) 업데이트
+
+동기화할 때마다 `main`을 강제 푸시하므로 장치는 일반 pull로 따라오지 못합니다.
+
+- Carrot Web 도구의 **git pull**과 자동 업데이트는 `git merge --ff-only`로 동작해서, 강제 푸시된 `main`에서는 실패합니다.
+- Carrot Web 도구의 **저장소 초기화**는 origin을 `ajouatom/openpilot`으로 바꿉니다. 이 포크 장치에서 쓰면 upstream으로 돌아갑니다.
+
+장치에 SSH로 접속해 갱신합니다.
+
+```bash
+cd /data/openpilot
+git fetch origin
+git reset --hard origin/main
+sudo reboot
+```
+
+장치를 처음 이 포크로 바꿀 때는 origin과 fetch 범위를 먼저 바꿉니다.
+
+```bash
+cd /data/openpilot
+git remote set-url origin https://github.com/mudchobo/carrotpilot.git
+git config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+git fetch origin
+git checkout -f -B main origin/main
+sudo reboot
+```
+
+재부팅하면 장치가 다시 빌드합니다. Panda safety 코드(`safety_hyundai.h`)가 포크에 들어 있으므로 Panda 펌웨어도
+이때 다시 빌드·기록돼야 합니다.
+
+## 주의할 점
+
+- **`AGENTS.md`는 upstream 개발자의 저장소 메모입니다.** 고치지 않습니다. upstream이 동기화마다 맨 위에 항목을
+  추가하므로 고치면 매번 충돌합니다. 그 안의 NAS 리플레이 배포·Wiki 푸시 같은 지시는 upstream 인프라용이라
+  이 포크에는 해당하지 않습니다.
+- **커밋 작성자는 `mudchobo`입니다.** 이 저장소의 `.git/config`에 `user.name mudchobo`,
+  `user.email 1011214+mudchobo@users.noreply.github.com`을 둡니다. 전역 gitconfig는 회사 계정이므로 섞이지 않게 합니다.
+- **upstream 커밋이 들어 있는 범위를 다시 쓰지 않습니다**(`git filter-branch`, upstream 구간을 포함한 rebase 등).
+  upstream 커밋의 해시와 GitHub 서명이 바뀌어 upstream과 갈라집니다.
+- 생성 DBC(`hyundai_palisade_2023_generated.dbc`, `hyundai_radar_210_21f_generated.dbc`)는 커밋하지 않습니다.
+  장치 빌드 때 `opendbc_repo/opendbc/dbc/SConscript`가 `dbc/generator/`에서 만듭니다.
+- upstream은 Git LFS를 쓰지 않으므로(일반 Git 객체로 전환됨) 푸시에 LFS 제약은 없습니다.
+
+## 푸시 전 확인
+
+```bash
+cd opendbc_repo
+
+# safety 라이브러리 (Linux는 scons, macOS는 직접 빌드)
+(cd opendbc/safety/tests/libsafety && clang -Wall -Werror -fno-builtin -std=gnu11 -Wfatal-errors \
+  -Wno-pointer-to-int-cast -I. -I../../board -I../.. -I../../.. -I../../../.. -shared -fPIC safety.c -o libsafety.so)
+
+# 블렌디드 전용 테스트 — 모두 통과해야 함
+python -m pytest opendbc/safety/tests/test_hyundai_can_canfd_blended.py \
+                 opendbc/car/hyundai/tests/test_can_canfd_blended.py
+```
+
+- 기존 현대 테스트(`opendbc/safety/tests/test_hyundai*.py`, `opendbc/car/hyundai/tests`, `opendbc/car/tests`)는
+  upstream에서도 실패하는 항목이 많습니다. 전부 통과를 기대하지 말고, `upstream/carrot-wip`에서 돌린 실패 목록과
+  비교해 **새로 실패한 항목이 없는지** 봅니다.
+- 차량 쪽 테스트는 `openpilot.common.params`(Cython)를 import합니다. 빌드되지 않은 macOS에서는 Params를 dict로
+  대신하는 작은 pytest 플러그인이 필요합니다.
+- `safety_hyundai.h`를 고쳤다면 `opendbc/safety/tests/misra/test_misra.sh`(cppcheck 필요)도 돌립니다.
+- 위 테스트는 로컬 검증일 뿐이고 실차 동작을 보장하지 않습니다.
+
+---
+
 # carrotpilot
 
 [한국어](#한국어) · [English](#english) · [简体中文](#简体中文)

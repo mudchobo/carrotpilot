@@ -50,6 +50,48 @@ CORNER_OBJECT_430_TRACK_ID_OFFSET = 300
 CORNER_OBJECT_430_DBC = 'hyundai_canfd_corner_radar_430_generated'
 
 
+# CAN/CAN FD blended (2023-24 Palisade/Telluride HDA II) front radar: 16 CAN FD messages of 32 bytes at
+# 20 Hz on A-CAN, two tracks each. Ported from mudchobo/openpilot pal23-hda2 (originally yufeng66's
+# pal23sp-hda2 branch). The decoder is only used when every message is seen with 32 bytes at fingerprinting.
+RADAR_210_START_ADDR = 0x210
+RADAR_210_MSG_COUNT = 16
+RADAR_210_MSG_SIZE = 32
+RADAR_210_DBC = "hyundai_radar_210_21f_generated"
+RADAR_210_TRACK_PREFIXES = ("1_", "2_")
+RADAR_210_VALID_STATES = (3, 4)  # measured, coasted
+RADAR_210_STATE_ALT_MAP = {0: 0, 1: 1, 2: 3, 3: 4}
+# Only stationary and moving targets are fused. Unknown, "stopped" and oncoming targets are dropped,
+# matching the radar track mode of the branch this was ported from.
+RADAR_210_FUSED_MOTION_STATES = (1, 2)
+# A slot that loses its target and acquires another one gets a new trackId, so a lead filter never
+# carries one object's history into the next. Kept far away from the fixed slot/corner track IDs.
+RADAR_210_SLOT_KEY_OFFSET = 4000
+RADAR_210_TRACK_ID_START = 2_000_000
+
+
+def has_radar_210_21f(bus_fingerprint: dict[int, int]) -> bool:
+  return all(bus_fingerprint.get(addr) == RADAR_210_MSG_SIZE
+             for addr in range(RADAR_210_START_ADDR, RADAR_210_START_ADDR + RADAR_210_MSG_COUNT))
+
+
+def get_radar_210_state(msg, prefix: str) -> int:
+  state = int(msg[f"{prefix}STATE"])
+  if state == 0:
+    # the compact dialect of this radar leaves STATE zero and reports a 2-bit lifecycle instead
+    return RADAR_210_STATE_ALT_MAP.get(int(msg[f"{prefix}STATE_ALT"]), 0)
+  return state
+
+
+def radar_210_track_valid(msg, prefix: str) -> bool:
+  return (get_radar_210_state(msg, prefix) in RADAR_210_VALID_STATES and
+          int(msg[f"{prefix}MOTION_STATE"]) in RADAR_210_FUSED_MOTION_STATES)
+
+
+def get_radar_210_can_parser(CP):
+  messages = [(f"RADAR_TRACK_{addr:x}", 20) for addr in range(RADAR_210_START_ADDR, RADAR_210_START_ADDR + RADAR_210_MSG_COUNT)]
+  return CANParser(RADAR_210_DBC, messages, CanBus(CP).ACAN)
+
+
 def canfd_group2_track_status(msg):
   """Return the existing age gate and the radar-native object state."""
   return msg['VALID_CNT'] > 10, int(msg['VALID'])
@@ -571,6 +613,10 @@ class RadarInterface(RadarInterfaceBase):
     self.params = Params()
     self.radar_track_mode = self.params.get_int("EnableRadarTracks")
     self.radar_tracks = self.radar_track_mode >= 1
+    self.blended = bool(CP.flags & HyundaiFlags.CAN_CANFD_BLENDED)
+    self.radar_210 = (self.radar_tracks and self.blended and
+                      bool(CP.extFlags & HyundaiExtFlags.RADAR_210_21F_BLENDED))
+    self.radar_210_next_track_id = RADAR_210_TRACK_ID_START
     self.bosch = None
     self._bosch_objects = ()
     self._bosch_now_ns = 0
@@ -605,20 +651,30 @@ class RadarInterface(RadarInterfaceBase):
     self.corner_object_180_missed_updates = 0
     self.corner_object_430_missed_updates = 0
     self.corner_object_track_ids = CornerObjectTrackIdManager()
-    self.rcp_tracks = get_radar_can_parser(
-      CP, self.radar_tracks and self.bosch is None, self.radar_start_addr, self.radar_msg_count,
-      self.radar_required_msg_count, self.radar_group4,
-    )
+    if self.blended:
+      # The blended platform has no classic 0x500 radar bus: only the A-CAN 0x210-0x21F tracks exist.
+      self.rcp_tracks = get_radar_210_can_parser(CP) if self.radar_210 else None
+    else:
+      self.rcp_tracks = get_radar_can_parser(
+        CP, self.radar_tracks and self.bosch is None, self.radar_start_addr, self.radar_msg_count,
+        self.radar_required_msg_count, self.radar_group4,
+      )
     self.rcp_corner_objects = get_corner_object_can_parser(CP, self.corner_object_tracks)
     self.rcp_corner_objects_180 = get_corner_object_180_can_parser(CP, self.corner_object_180_tracks)
     self.rcp_corner_objects_430 = get_corner_object_430_can_parser(CP, self.corner_object_430_tracks)
     # Enabling raw radar tracks on legacy CAN disables the stock SCC11 stream on
     # some Hyundai/Kia platforms. Camera-SCC cars may still use SCC11.
     use_scc_parser = self.bosch is not None or not (self.radar_tracks and not self.canfd and not (CP.flags & HyundaiFlags.CAMERA_SCC))
+    # Blended SCC11/SCC12 carry no lateral object fields, and openpilot longitudinal disables the
+    # ADAS Driving ECU that sends them, so there is no SCC object to use.
+    if self.blended:
+      use_scc_parser = False
     self.rcp_scc = get_radar_can_parser_scc(CP) if use_scc_parser else None
     self.trigger_msg_scc = 416 if self.canfd else 0x420
 
     self.trigger_msg_tracks = self.radar_start_addr + self.radar_required_msg_count - 1
+    if self.radar_210:
+      self.trigger_msg_tracks = RADAR_210_START_ADDR + RADAR_210_MSG_COUNT - 1
     self.trigger_msg_corner_objects = CORNER_OBJECT_235_START_ADDR + CORNER_OBJECT_235_MSG_COUNT - 1
     self.trigger_msg_corner_objects_180 = CORNER_OBJECT_180_START_ADDR + CORNER_OBJECT_180_MSG_COUNT - 1
     self.trigger_msg_corner_objects_430 = CORNER_OBJECT_430_RIGHT_START_ADDR + CORNER_OBJECT_430_MSG_COUNT_PER_SIDE - 1
@@ -648,7 +704,7 @@ class RadarInterface(RadarInterfaceBase):
     self.group3_track_ids = Group3TrackIds()
 
     # Initialize pts
-    if self.rcp_tracks is not None:
+    if self.rcp_tracks is not None and not self.radar_210:
       total_tracks = self.radar_msg_count * (2 if self.radar_group1 else 1)
       for track_id in range(total_tracks):
         t_id = track_id + 32
@@ -683,6 +739,31 @@ class RadarInterface(RadarInterfaceBase):
         self.pts[t_id].radarSource = "corner430"
 
     self.frame = 0
+
+  def _update_210(self):
+    for addr in range(RADAR_210_START_ADDR, RADAR_210_START_ADDR + RADAR_210_MSG_COUNT):
+      msg = self.rcp_tracks.vl[f"RADAR_TRACK_{addr:x}"]
+      for i, prefix in enumerate(RADAR_210_TRACK_PREFIXES):
+        key = RADAR_210_SLOT_KEY_OFFSET + (addr - RADAR_210_START_ADDR) * len(RADAR_210_TRACK_PREFIXES) + i
+        if not radar_210_track_valid(msg, prefix):
+          self.pts.pop(key, None)
+          continue
+
+        point = self.pts.get(key)
+        if point is None:
+          point = structs.RadarData.RadarPoint()
+          point.trackId = self.radar_210_next_track_id
+          point.radarSource = "frontRadar"
+          point.measured = True
+          self.radar_210_next_track_id += 1
+          self.pts[key] = point
+
+        point.dRel = msg[f"{prefix}LONG_DIST"]
+        point.yRel = msg[f"{prefix}LAT_DIST"]
+        point.vRel = msg[f"{prefix}REL_SPEED"]
+        point.vLead = point.vRel + self.v_ego
+        point.aRel = msg[f"{prefix}REL_ACCEL"]
+        point.yvRel = msg[f"{prefix}REL_LAT_SPEED"]
 
   def set_bosch_context(self, now_ns, pose=None, pose_ns=0, model=None, model_ns=0):
     """Optional receive context; Device yaw is right-positive, radar y is left."""
@@ -889,6 +970,10 @@ class RadarInterface(RadarInterfaceBase):
     return ret
 
   def _update(self, updated_messages):
+    if self.radar_210:
+      self._update_210()
+      return
+
     if self.radar_group3:
       objects = {
         addr: Group3Object.from_signals(self.rcp_tracks.vl[f"RADAR_TRACK_{addr:x}"])

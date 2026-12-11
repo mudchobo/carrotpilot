@@ -54,6 +54,16 @@ This path does not update `EnableRadarTracksResult`, so a missing value or a val
 
 Here, passive describes how radar input is received; it does not put all of carrotpilot into dashcam-only operation or disable steering or longitudinal control. The exception does not apply when Bosch is not detected or `EnableRadarTracks` is not positive.
 
+<a id="can-canfd-blended"></a>
+### Palisade / Telluride 2023-24 HDA II (CAN/CAN FD blended)
+
+`HYUNDAI_PALISADE_2023` combines a CAN FD ADAS bus (A-CAN) with a classic CAN powertrain bus (E-CAN) and needs a second panda. On this platform `EnableRadarTracks` behaves as follows:
+
+- `-2`, `1`, `2` and `3` use carrotpilot longitudinal control. Startup disables the ADAS Driving ECU (`0x730`) on E-CAN, and carrotpilot sends SCC11, SCC12, SCC14 and the related auxiliary messages instead. `-1` and `0` keep stock SCC longitudinal control and only steer.
+- Radar tracks are received from A-CAN `0x210`–`0x21F` (32 bytes each, two tracks per message) without an activation request. They are used only when all 16 messages are detected with 32 bytes at startup. Only measured or coasted tracks of stationary or moving targets are used; stopped, oncoming and unknown-motion targets are dropped.
+- SCC object messages are not read on this platform, so SCC association and SCC fallback do not apply.
+- `EnableRadarTracksResult` is not updated. This path ports the behavior of an earlier sunnypilot-based fork and has not yet been validated on a vehicle in carrotpilot.
+
 Legacy Mando front radars use the base 32 slots at `0x500–0x51F` for timing and CAN validity, and automatically consume the additional 32 slots at `0x520–0x53F` when the vehicle transmits them. The upper bank is optional, so it does not delay publication or invalidate CAN on a 32-slot vehicle; an upper-bank slot that stops arriving is removed on the next radar cycle.
 
 SCC lateral position may be fixed at zero or unreliable, so no SCC association uses it. Published SCC `yRel`, `dPath`, and `vLat` are zero as unused fields, not measured lane-center coordinates. Low-speed SCC L1 in mode `2` requires longitudinal range/speed agreement with vision; SCC lateral coordinates cannot establish stationary or moving path occupancy. Separate SCC L2 retains its vision or corner corroboration and confirmation dwell. In SCC-only modes `-1` and `0`, missing SCC immediately falls back to vision at probability `0.40` or higher; an acquired vision lead may persist above `0.35` for at most ten model frames. Front-mode central-vision checks and radar input validity/freshness checks remain active.

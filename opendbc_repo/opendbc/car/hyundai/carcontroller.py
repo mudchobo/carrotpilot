@@ -12,6 +12,7 @@ from opendbc.car.hyundai.stopping import CanfdStopping
 from opendbc.car.hyundai.steering_handover import SteeringHandover
 from opendbc.car.carlog import carlog
 from opendbc.car.hyundai.hyundaicanfd import CanBus
+from opendbc.car.hyundai.hyundaican_blended import CanCanfdBlendedMessages
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons, CarControllerParams, CAR, CAN_GEARS, HyundaiExtFlags, HyundaiSafetyFlags
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.vehicle_model import VehicleModel
@@ -202,6 +203,7 @@ class CarController(CarControllerBase):
     self.CAN = CanBus(CP)
     self.params = CarControllerParams(CP)
     self.packer = CANPacker(dbc_names[Bus.pt])
+    self.blended = CanCanfdBlendedMessages(self.CAN, self.packer) if CP.flags & HyundaiFlags.CAN_CANFD_BLENDED else None
     self.angle_limit_counter = 0
 
     self.accel_last = 0
@@ -638,7 +640,7 @@ class CarController(CarControllerBase):
         self.CP.openpilotLongitudinalControl and self.pedal_interceptor is None):
       # for longitudinal control, either radar or ADAS driving ECU
       addr, bus = 0x7d0, self.CAN.ECAN if self.CP.flags & HyundaiFlags.CANFD else 0
-      if self.CP.flags & HyundaiFlags.CANFD_HDA2.value:
+      if self.CP.flags & (HyundaiFlags.CANFD_HDA2 | HyundaiFlags.CAN_CANFD_BLENDED):
         addr, bus = 0x730, self.CAN.ECAN
       can_sends.append(make_tester_present_msg(addr, bus, suppress_response=True))
 
@@ -647,8 +649,13 @@ class CarController(CarControllerBase):
         can_sends.append(make_tester_present_msg(0x7b1, self.CAN.ECAN, suppress_response=True))
 
     camera_scc = self.CP.flags & HyundaiFlags.CAMERA_SCC
+    # CAN/CAN FD blended HDA II platforms (Palisade 2023)
+    if self.blended is not None:
+      can_sends.extend(self.create_blended_messages(CC, CS, actuators, hud_control, apply_steer_req, apply_torque,
+                                                    torque_fault, accel, stopping, set_speed_in_units,
+                                                    left_lane_warning, right_lane_warning))
     # CAN-FD platforms
-    if self.CP.flags & HyundaiFlags.CANFD:
+    elif self.CP.flags & HyundaiFlags.CANFD:
       hda2 = self.CP.flags & HyundaiFlags.CANFD_HDA2
       hda2_long = hda2 and self.CP.openpilotLongitudinalControl
       # steering control
@@ -803,6 +810,39 @@ class CarController(CarControllerBase):
     return new_actuators, can_sends
 
 
+  def create_blended_messages(self, CC, CS, actuators, hud_control, apply_steer_req, apply_torque, torque_fault,
+                              accel, stopping, set_speed_in_units, left_lane_warning, right_lane_warning):
+    can_sends = []
+    long_control = self.CP.openpilotLongitudinalControl
+
+    # steering: the CAN FD LKAS request is relayed by the ADAS Driving ECU; with openpilot longitudinal that ECU
+    # is disabled, so LKAS11 also goes to the MDPS directly.
+    can_sends.append(self.blended.create_lkas(CC.enabled, apply_steer_req, apply_torque, CS.out.vEgo))
+    if long_control:
+      can_sends.append(self.blended.create_lkas11(self.frame, CC.enabled, apply_steer_req, apply_torque, torque_fault,
+                                                  hud_control.leftLaneVisible, hud_control.rightLaneVisible,
+                                                  left_lane_warning, right_lane_warning, CS.out.vEgo))
+
+    if self.frame % 5 == 0:
+      # prevent the stock LFA from activating by sending "no lane lines detected" to the ADAS Driving ECU
+      if CS.cam_0x2a4 is not None:
+        can_sends.append(self.blended.create_suppress_lfa(CS.cam_0x2a4))
+      if long_control:
+        can_sends.append(self.blended.create_lfahda_mfc(CC.enabled, CC.latActive))
+
+    if long_control:
+      can_sends.extend(self.blended.create_adrv_messages())
+      can_sends.extend(self.blended.create_radar_aux_messages(self.frame))
+      if self.frame % 2 == 0:
+        self.hyundai_jerk.make_jerk(self.CP, CS, accel, actuators, hud_control)
+        self.hyundai_jerk.check_carrot_cruise(CC, CS, hud_control, stopping, accel, actuators.aTarget)
+        can_sends.extend(self.blended.create_acc_commands(int(self.frame / 2), CC.enabled, accel, self.hyundai_jerk,
+                                                          hud_control, set_speed_in_units, stopping,
+                                                          CC.cruiseControl.override, CS, self.soft_hold_mode))
+    else:
+      can_sends.extend(self.create_button_messages(CC, CS, use_clu11=True))
+    return can_sends
+
   def create_button_messages(self, CC: structs.CarControl, CS: CarState, use_clu11: bool):
     can_sends = []
     if CS.out.brakePressed or CS.out.brakeHoldActive or CS.out.parkingBrake:
@@ -811,20 +851,22 @@ class CarController(CarControllerBase):
       if CS.clu11 is None:
         return can_sends
 
+      # Blended HDA II cars carry CLU11 on the second panda's E-CAN.
+      clu11_bus = self.CAN.ECAN if self.blended is not None else None
       if CC.cruiseControl.cancel:
-        can_sends.append(hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.CANCEL, self.CP))
+        can_sends.append(hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.CANCEL, self.CP, clu11_bus))
       elif False: #CC.cruiseControl.resume:
         # send resume at a max freq of 10Hz
         if (self.frame - self.last_button_frame) * DT_CTRL > 0.1:
           # send 25 messages at a time to increases the likelihood of resume being accepted
-          can_sends.extend([hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.RES_ACCEL, self.CP)] * 25)
+          can_sends.extend([hyundaican.create_clu11(self.packer, self.frame, CS.clu11, Buttons.RES_ACCEL, self.CP, clu11_bus)] * 25)
           if (self.frame - self.last_button_frame) * DT_CTRL >= 0.15:
             self.last_button_frame = self.frame
 
       if self.last_button_frame != self.frame:
         send_button = self.make_spam_button(CC, CS)
         if send_button > 0:
-          can_sends.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, send_button, self.CP))
+          can_sends.append(hyundaican.create_clu11_button(self.packer, self.frame, CS.clu11, send_button, self.CP, clu11_bus))
 
     else:
 
