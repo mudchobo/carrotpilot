@@ -2,6 +2,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from opendbc.can.dbc import DBC
 from opendbc.car.hyundai.carstate import CarState, _get_legacy_button_capabilities
 from opendbc.car.hyundai.values import Buttons, HyundaiFlags
 
@@ -31,6 +32,16 @@ def make_canfd_main_carstate(*, main_enabled=True, manual_main_off_latched=False
 ))
 def test_legacy_button_capabilities_follow_fingerprint(fingerprint, expected):
   assert _get_legacy_button_capabilities(fingerprint) == expected
+
+
+@pytest.mark.parametrize(("dbc_name", "expected"), (
+  ("hyundai_kia_generic", (True, True, True)),
+  # the Palisade 2023 HDA II E-CAN carries 0x3EF/0x416, which its DBC does not define
+  ("hyundai_palisade_2023_generated", (True, False, False)),
+))
+def test_legacy_button_capabilities_require_dbc_message(dbc_name, expected):
+  fingerprint = {0x391: 8, 0x3EF: 8, 0x416: 8}
+  assert _get_legacy_button_capabilities(fingerprint, DBC(dbc_name).addr_to_msg) == expected
 
 
 def test_standard_button_messages_do_not_access_missing_alt_messages():

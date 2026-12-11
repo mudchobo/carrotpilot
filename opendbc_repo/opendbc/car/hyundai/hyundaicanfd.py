@@ -93,9 +93,11 @@ def hyundai_crc8(data: bytes) -> int:
   return crc ^ 0xFF
 
 class CanBus(CanBusBase):
-  def __init__(self, CP, fingerprint=None, lka_steering=None) -> None:
+  def __init__(self, CP, fingerprint=None, lka_steering=None, blended=None) -> None:
     super().__init__(CP, fingerprint)
 
+    if CP is not None:
+      blended = bool(CP.flags & HyundaiFlags.CAN_CANFD_BLENDED)
     if lka_steering is None:
       lka_steering = CP.flags & HyundaiFlags.CANFD_HDA2.value if CP is not None else False
 
@@ -103,7 +105,11 @@ class CanBus(CanBusBase):
     # have a different harness than the LFA steering variants in order to split
     # a different bus, since the steering is done by different ECUs.
     self._a, self._e = 1, 0
-    if lka_steering and Params().get_int("HyundaiCameraSCC") == 0:  #배선개조는 무조건 Bus0가 ECAN임.
+    if blended:
+      # CAN/CAN FD blended (Palisade 2023 HDA2): the second panda sees the CAN FD ADAS bus on
+      # bus 0 and the classic powertrain bus on bus 1. HyundaiCameraSCC wiring is not supported.
+      self._a, self._e = 0, 1
+    elif lka_steering and Params().get_int("HyundaiCameraSCC") == 0:  #배선개조는 무조건 Bus0가 ECAN임.
       self._a, self._e = 0, 1
 
     self._a += self.offset
