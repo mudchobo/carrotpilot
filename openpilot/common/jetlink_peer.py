@@ -1,8 +1,11 @@
 """Conservative peer classification; HELLO is descriptive, not authentication."""
 import re
 
-MAC_DEVICE = re.compile(r'(?:coreml|ane(?:-whole)?)-Apple[ _-]M[1-9][0-9]*(?:[ _-](?:Pro|Max|Ultra))?', re.I)
-IOS_DEVICE = re.compile(r'(?:coreml|ane(?:-whole)?)-Apple[ _-][AM][1-9][0-9]*(?:[ _-](?:Pro|Max|Ultra))?', re.I)
+# Apple profiles the App serves on: ane, ane-both (Neural Engine Only, the
+# Mac and iPhone Apps' Automatic since 0.10), ane-whole and coreml. cpu is a
+# test profile and stays unrecognized.
+MAC_DEVICE = re.compile(r'(?:coreml|ane(?:-whole|-both)?)-Apple[ _-]M[1-9][0-9]*(?:[ _-](?:Pro|Max|Ultra))?', re.I)
+IOS_DEVICE = re.compile(r'(?:coreml|ane(?:-whole|-both)?)-Apple[ _-][AM][1-9][0-9]*(?:[ _-](?:Pro|Max|Ultra))?', re.I)
 ANDROID_DEVICE = re.compile(r'(?:htp(?:-whole)?|gpu|npu)-[A-Za-z0-9_.-]+', re.I)
 
 

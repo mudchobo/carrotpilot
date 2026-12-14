@@ -23,7 +23,8 @@ from jetlink.transport.base import LinkError, LinkTimeout
 PEER = {'protocol': 2, 'backend': 'ort', 'device': 'ane-Apple_M1_Pro'}
 
 
-@pytest.mark.parametrize('tag', ['ane-Apple_M1_Pro', 'coreml-Apple-M2-Max', 'ane-whole-Apple_M4', 'ane-Apple_M3_Ultra'])
+@pytest.mark.parametrize('tag', ['ane-Apple_M1_Pro', 'coreml-Apple-M2-Max', 'ane-whole-Apple_M4', 'ane-Apple_M3_Ultra',
+                                 'ane-both-Apple_M5_Max', 'ane-both-Apple_M1'])
 def test_mac_recognition_is_transport_and_backend_specific(tag):
   peer = dict(PEER, device=tag)
   assert is_mac_peer(peer)
@@ -34,7 +35,8 @@ def test_mac_recognition_is_transport_and_backend_specific(tag):
 
 @pytest.mark.parametrize('change', [dict(device='coreml-Apple_A17_Pro'), dict(device='ane-unknown'),
   dict(device='cpu-Apple_M1_Pro'), dict(device='ane-Apple_M1_extra'), dict(protocol=1),
-  dict(protocol=True), dict(carrot_host=[]), dict(device=None)])
+  dict(protocol=True), dict(carrot_host=[]), dict(device=None), dict(device='ane-both-Apple_A18_Pro'),
+  dict(device='ane-bothx-Apple_M1'), dict(device='cpu-both-Apple_M1')])
 def test_unknown_or_conflicting_identity_is_not_mac(change):
   assert not is_mac_peer(dict(PEER, **change))
 
@@ -47,6 +49,7 @@ def test_mac_protocol_versions(version):
 @pytest.mark.parametrize(('peer', 'mode'), [
   ({'protocol': 3, 'backend': 'ort', 'device': 'ane-whole-Apple_A17_Pro'}, 'ios'),
   ({'protocol': 3, 'backend': 'ort', 'device': 'ane-whole-Apple_M4'}, 'ios'),
+  ({'protocol': 3, 'backend': 'ort', 'device': 'ane-both-Apple_A15'}, 'ios'),
   ({'protocol': 3, 'backend': 'ort', 'device': 'htp-SM8650'}, 'android'),
   ({'protocol': 3, 'backend': 'litert', 'device': 'gpu-Tensor_G4'}, 'android'),
   ({'protocol': 3, 'backend': 'litert', 'device': 'npu-Tensor_G4-12345678'}, 'android'),
@@ -148,6 +151,7 @@ class DesktopTransport(TcpTransport):
 @pytest.mark.parametrize(('peer_description', 'mode'), [
   (PEER, 'usb'),
   ({'protocol': 3, 'backend': 'ort', 'device': 'ane-Apple_M4'}, 'usb'),
+  ({'protocol': 3, 'backend': 'ort', 'device': 'ane-both-Apple_M5_Max'}, 'usb'),
   ({'protocol': 3, 'backend': 'ort', 'device': 'ane-whole-Apple_A17_Pro'}, 'ios'),
   ({'protocol': 3, 'backend': 'litert', 'device': 'gpu-Tensor_G4'}, 'android'),
 ])

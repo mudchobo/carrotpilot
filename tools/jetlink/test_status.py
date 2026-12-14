@@ -55,6 +55,7 @@ def test_handoff_subprocess_error_reaches_screen_diagnostics(tmp_path, monkeypat
   ({'protocol': 2, 'backend': 'ort', 'device': 'coreml-Apple-M1'}, 'MAC'),
   ({'protocol': 2, 'backend': 'ort', 'device': 'ane-Apple_M1_Pro'}, 'MAC'),
   ({'protocol': 3, 'backend': 'ort', 'device': 'ane-Apple_M4'}, 'MAC'),
+  ({'protocol': 3, 'backend': 'ort', 'device': 'ane-both-Apple_M5_Max'}, 'MAC'),
   ({'protocol': 2, 'backend': 'ort', 'device': 'coreml-Apple_A17_Pro'}, 'Jetlink'),
   ({'backend': 'trt', 'device': 'RTX-sm89'}, 'Jetlink'),
   ({'carrot_host': 'untrusted text'}, 'Jetlink'), ({'carrot_host': []}, 'Jetlink'), (None, 'Jetlink'),

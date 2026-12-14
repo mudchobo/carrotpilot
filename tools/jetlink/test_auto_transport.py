@@ -21,6 +21,9 @@ MAC = {'protocol': 3, 'backend': 'ort', 'device': 'ane-Apple_M4'}
 ANDROID = {'protocol': 3, 'backend': 'litert', 'device': 'gpu-Tensor_G4'}
 IPHONE = {'protocol': 3, 'backend': 'ort', 'device': 'ane-Apple_A17_Pro'}
 IPAD = {'protocol': 3, 'backend': 'ort', 'device': 'ane-Apple_M4'}
+# The Mac and iPhone Apps' Automatic processor (Neural Engine Only) since 0.10
+MAC_ANE_BOTH = {'protocol': 3, 'backend': 'ort', 'device': 'ane-both-Apple_M5_Max'}
+IPHONE_ANE_BOTH = {'protocol': 3, 'backend': 'ort', 'device': 'ane-both-Apple_A17_Pro'}
 JETSON = {'protocol': 2, 'backend': 'trt', 'device': 'orin', 'carrot_host': 'jetson'}
 
 
@@ -54,6 +57,8 @@ def test_incomplete_bootstrap_identity_is_not_accepted(changes):
 @pytest.mark.parametrize('peer,path,expected', [
   (MAC, 'usb', 'usb'), (ANDROID, 'usb', 'android'),
   (IPHONE, 'tcp', 'ios'), (IPAD, 'tcp', 'ios'),
+  (MAC_ANE_BOTH, 'usb', 'usb'), (MAC_ANE_BOTH, 'tcp', 'ios'),
+  (IPHONE_ANE_BOTH, 'tcp', 'ios'), (IPHONE_ANE_BOTH, 'usb', None),
   (IPHONE, 'usb', None), (ANDROID, 'tcp', None), (JETSON, 'usb', None),
   (dict(MAC, carrot_host='jetson'), 'usb', None),
   (dict(ANDROID, protocol=2), 'usb', None),
